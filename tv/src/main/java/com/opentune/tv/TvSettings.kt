@@ -28,11 +28,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import com.opentune.data.account.AccountStore
 import com.opentune.data.account.PairingReceiver
+import com.opentune.data.offline.OfflineAccountStore
 import com.opentune.data.settings.AppSettings
 import com.opentune.data.settings.AudioQuality
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -47,6 +52,16 @@ fun SettingsScreen(nav: TvNav) {
     val remote = nav.remote
     val paired by (remote?.phones?.phones ?: MutableStateFlow(emptyList())).collectAsState()
     val connected by (remote?.controllers ?: MutableStateFlow(emptyList())).collectAsState()
+    val context = LocalContext.current
+    var backupNote by remember { mutableStateOf<String?>(null) }
+    val pickBackup = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val tmp = File(context.cacheDir, "opentune_offline_restore_${System.currentTimeMillis()}.db")
+            context.contentResolver.openInputStream(uri)?.use { input -> java.io.FileOutputStream(tmp).use { output -> input.copyTo(output) } }
+            if (OfflineAccountStore.restore(context, tmp)) OfflineAccountStore.refresh()
+        }
+    }
 
     if (pairing) {
         SignInPanel(onClose = { pairing = false })
@@ -69,6 +84,30 @@ fun SettingsScreen(nav: TvNav) {
             } else {
                 SettingRow("Sign in", "Use your phone to bring your YouTube Music account here", "Sign in") { pairing = true }
             }
+        }
+        item { Heading("Offline account") }
+        item {
+            val offline by OfflineAccountStore.currentAccount.collectAsState()
+            val following by OfflineAccountStore.followed.collectAsState()
+            SettingRow(
+                "Offline profiles", "Local accounts that hold your follows, with no YouTube sign-in",
+                offline?.name ?: "None",
+            ) { }
+        }
+        item {
+            SettingRow(
+                "Back up database", backupNote ?: "One file holds every offline profile and its follows", null,
+            ) {
+                runCatching {
+                    val target = File(context.filesDir, "opentune_offline_backup_${System.currentTimeMillis()}.db")
+                    if (OfflineAccountStore.backup(context, target)) backupNote = "Saved to ${target.name}"
+                }
+            }
+        }
+        item {
+            SettingRow(
+                "Restore database", "Load an offline database file made by OpenTune", null,
+            ) { pickBackup.launch(ActivityResultContracts.GetContent()) }
         }
         item { Heading("Playback") }
         item {

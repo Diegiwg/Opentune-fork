@@ -39,7 +39,7 @@ class TvApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         com.opentune.data.CrashLog.install(this)
-        Core.init(this, phone = false)
+        Core.init(this, phone = false, tv = true)
         // The words on every screen, in the TV's own language.
         com.opentune.i18n.Tr.use(this, "")
         MusicRepository.init(this)

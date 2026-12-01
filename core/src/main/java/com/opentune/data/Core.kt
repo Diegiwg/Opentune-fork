@@ -22,7 +22,7 @@ object Core {
      * and TV app does: new-release alerts, update checks and usage counts.
      */
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun init(app: Application, phone: Boolean = true) {
+    fun init(app: Application, phone: Boolean = true, tv: Boolean = false) {
         // Media3's warnings and errors (a failed load, a decoder that won't
         // start) into the app's own log as well as logcat, for "Copy log".
         androidx.media3.common.util.Log.setLogger(object : androidx.media3.common.util.Log.Logger {
@@ -63,12 +63,15 @@ object Core {
         com.opentune.data.radio.Radio.init(app)
         if (phone) {
             com.opentune.data.addons.AddonRefreshWorker.schedule(app)
-            com.opentune.data.releases.NewReleases.init(app)
             com.opentune.data.UpdateCheck.init(app)
             com.opentune.data.UpdateLock.init(app)
             com.opentune.data.UpdateCheck.schedule(app)
             com.opentune.data.Usage.init(app)
         }
+        // The offline accounts and the releases they follow are the local side of a listener:
+        // the phone and the TV both hold one, and neither needs a YouTube sign-in to do so.
+        com.opentune.data.offline.OfflineAccountStore.init(app)
+        if (phone || tv) com.opentune.data.releases.NewReleases.init(app)
         // Spotify sign-in is gone; drop any tokens an earlier version kept.
         app.deleteSharedPreferences("spotify")
         // The waveform seek bar is gone; drop the waveforms an earlier version saved.

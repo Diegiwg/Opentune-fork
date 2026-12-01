@@ -1,6 +1,5 @@
 package com.opentune.data.releases
 
-import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -24,25 +23,24 @@ import com.opentune.data.innertube.Innertube
 import com.opentune.data.innertube.InnertubeParser
 import com.opentune.data.model.ArtistPage
 import com.opentune.data.model.ShelfItem
+import com.opentune.data.offline.OfflineAccountStore
 import com.opentune.data.settings.AppSettings
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 
 /**
  * Alerts for new albums and singles from artists you follow (the bell on
  * an artist's page). Twice a day, with a connection, each followed artist's
  * page is read and any album or single not seen before is announced in a
- * notification that opens it. Following needs no account: the list is kept
- * on the phone.
+ * notification that opens it. Following needs no account: the offline accounts
+ * the app keeps in its own database hold the list, so a listener that never
+ * signed in follows from there just like a signed-in one.
  */
 object NewReleases {
     private const val TAG = "NewReleases"
@@ -62,49 +60,44 @@ object NewReleases {
 
     data class Release(val artist: Followed, val item: ShelfItem)
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val lock = Mutex()
-    private var file: File? = null
+
+    /** The offline listener's follows, as the SQLite database they live in holds them. */
+    val followed: StateFlow<List<Followed>> get() = OfflineAccountStore.followed
+
     private var appContext: Context? = null
-    private val _followed = MutableStateFlow<List<Followed>>(emptyList())
-    val followed: StateFlow<List<Followed>> = _followed.asStateFlow()
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        val f = File(context.filesDir, "followed-artists.json")
-        file = f
-        _followed.value = runCatching { json.decodeFromString(ListSerializer(Followed.serializer()), f.readText()) }.getOrDefault(emptyList())
+        OfflineAccountStore.init(context.applicationContext)
         schedule(context)
     }
 
-    fun isFollowed(browseId: String) = _followed.value.any { it.browseId == browseId }
+    fun isFollowed(browseId: String) = OfflineAccountStore.isFollowed(browseId)
 
-    /**
-     * Follows the artist on [page]. What's on the page now counts as seen:
-     * only releases after today are announced.
-     */
     fun follow(context: Context, browseId: String, page: ArtistPage) {
-        add(context, Followed(browseId, page.name ?: "Artist", page.thumbnailUrl, releasesOf(page).mapTo(HashSet()) { it.browseId!! }))
+        OfflineAccountStore.follow(browseId, page.name ?: "Artist", page.thumbnailUrl, releasesOf(page).mapTo(HashSet()) { it.browseId!! })
     }
 
-    /**
-     * Follows an artist known only by name and photo, as the welcome's picks
-     * are. With nothing seen yet, the first check takes what's out as seen
-     * (see [diff]), so nothing old is announced.
-     */
-    fun follow(context: Context, browseId: String, name: String, thumbnailUrl: String?) =
-        add(context, Followed(browseId, name, thumbnailUrl))
+    fun follow(context: Context, browseId: String, name: String, thumbnailUrl: String?) = OfflineAccountStore.follow(browseId, name, thumbnailUrl, emptySet())
 
-    private fun add(context: Context, artist: Followed) {
-        _followed.value = listOf(artist) + _followed.value.filterNot { it.browseId == artist.browseId }
-        save()
-        schedule(context)
-    }
+    fun unfollow(context: Context, browseId: String) = OfflineAccountStore.unfollow(browseId)
 
-    fun unfollow(context: Context, browseId: String) {
-        _followed.value = _followed.value.filterNot { it.browseId == browseId }
-        save()
-        schedule(context)
+    /** Reads every followed artist's page; the releases not seen before. Updates what's been seen. */
+    suspend fun check(): List<Release> = lock.withLock {
+        val out = mutableListOf<Release>()
+        val updated = OfflineAccountStore.followed.value.map { artist ->
+            val page = try {
+                InnertubeParser.parseArtistPage(Innertube.browse(artist.browseId))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Log.w(TAG, "Couldn't read ${artist.name}", e); return@map artist }
+            val (fresh, known) = diff(artist, releasesOf(page))
+            fresh.forEach { out += Release(artist, it) }
+            artist.copy(known = known, thumbnailUrl = page.thumbnailUrl ?: artist.thumbnailUrl)
+        }
+        // Someone may have followed or unfollowed while the pages were read.
+        updated.forEach { OfflineAccountStore.markReleases(it) }
+        out
     }
 
     /** Albums, singles and EPs on an artist's page, newest first as YouTube lists them. */
@@ -114,28 +107,6 @@ object NewReleases {
             .flatMap { it.items }
             .filter { it.browseId?.startsWith("MPRE") == true }
             .distinctBy { it.browseId }
-
-    /** Reads every followed artist's page; the releases not seen before. Updates what's been seen. */
-    suspend fun check(): List<Release> = lock.withLock {
-        val out = mutableListOf<Release>()
-        val updated = _followed.value.map { artist ->
-            val page = try {
-                InnertubeParser.parseArtistPage(Innertube.browse(artist.browseId))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Couldn't read ${artist.name}", e)
-                return@map artist
-            }
-            val (fresh, known) = diff(artist, releasesOf(page))
-            fresh.forEach { out += Release(artist, it) }
-            artist.copy(known = known, thumbnailUrl = page.thumbnailUrl ?: artist.thumbnailUrl)
-        }
-        // Someone may have followed or unfollowed while the pages were read.
-        _followed.value = _followed.value.map { now -> updated.firstOrNull { it.browseId == now.browseId }?.copy(followedAt = now.followedAt) ?: now }
-        save()
-        out
-    }
 
     /**
      * The releases in [current] that [artist] hasn't seen, and the new seen
@@ -156,7 +127,7 @@ object NewReleases {
         val work = runCatching { WorkManager.getInstance(context) }
             .onFailure { Log.w(TAG, "WorkManager unavailable", it) }
             .getOrNull() ?: return
-        if (_followed.value.isEmpty() || !AppSettings.library.value.releaseAlerts) {
+        if (OfflineAccountStore.followed.value.isEmpty() || !AppSettings.library.value.releaseAlerts) {
             work.cancelUniqueWork(WORK)
             return
         }
@@ -170,7 +141,7 @@ object NewReleases {
     /** Android 13+ asks before an app may post notifications. */
     fun canNotify(context: Context) =
         android.os.Build.VERSION.SDK_INT < 33 ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     fun notify(context: Context, releases: List<Release>) {
         if (releases.isEmpty() || !canNotify(context)) return
@@ -201,15 +172,6 @@ object NewReleases {
             } catch (e: SecurityException) {
                 Log.w(TAG, "Not allowed to notify", e)
             }
-        }
-    }
-
-    private fun save() {
-        val f = file ?: return
-        runCatching {
-            val tmp = File(f.parentFile, "${f.name}.tmp")
-            tmp.writeText(json.encodeToString(ListSerializer(Followed.serializer()), _followed.value))
-            tmp.renameTo(f)
         }
     }
 
